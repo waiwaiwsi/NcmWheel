@@ -1,0 +1,11 @@
+/target*/
+/dist/
+*.log
+*.dll
+*.asi
+*.pdb
+*.bak
+*.zip
+*.exe
+*.bin
+.env*
