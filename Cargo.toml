@@ -25,7 +25,8 @@ windows-sys = { version = "0.59", features = [
   # the console closed or Ctrl+C in it: Spotify's volume back first (close.rs)
   "Win32_System_Console",
 ] }
-windows = { version = "0.58", features = ["Media_Control","Foundation_Collections","Graphics_Imaging","Storage_Streams","Win32_Foundation","Win32_System_Com","Win32_Media_Audio","Win32_System_Threading","Win32_System_WinRT","Win32_System_Com_StructuredStorage","Win32_System_Variant"] }
+windows-core = "0.58"
+windows = { version = "0.58", features = ["implement","Media_Control","Foundation_Collections","Graphics_Imaging","Storage_Streams","Win32_Foundation","Win32_System_Com","Win32_Media_Audio","Win32_System_Threading","Win32_System_WinRT","Win32_System_Com_StructuredStorage","Win32_System_Variant"] }
 sha2 = "0.10"
 
 [profile.release]

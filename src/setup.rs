@@ -106,6 +106,7 @@ pub unsafe fn add_station(image:usize,r: usize) -> Result<usize, String> {
     log(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
     crate::silence::install(image,page)?;
     CLONE.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
+    crate::inject::install(image,page)?;
     // list insert: list[count] = list[wheel]; count+1; list[wheel] = clone; wheel+1; changed
     let l = r + O_LIST;
     wq(l + 8 * count, rq(l + 8 * wheel)); wd(r + O_COUNT, (count + 1) as u32);

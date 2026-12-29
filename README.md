@@ -1,74 +1,74 @@
-# NcmWheel · 网易云音乐电台
+# NcmWheel · 网易云音乐原生电台
 
-在 GTA VI 离线单机的原生电台轮盘中新增「网易云音乐」。歌曲由 Windows 上的网易云音乐客户端播放。插件通过系统媒体会话读歌名、歌手与封面，控制播放、暂停和切歌，通过 Core Audio 调整网易云独立会话音量。无需额外悬浮窗，不下载、录制或转播歌曲。
+在 GTA VI 离线单机的原生电台轮盘中新增「网易云音乐」。选台后，Windows 网易云客户端负责播放和管理队列，游戏通过自己的 WavePlayer 混音输出。轮盘显示曲名、歌手和专辑封面。
 
-**当前进度：第十二版（v12）**。本仓库只保留这一版。Cargo 清单沿用上游包版本 0.3.5。车载与耳机可用，场景收音机仍属实验功能。
+**WASAPI 实验分支** · [本次更新与实测](CHANGELOG.md) · [返回 v12 稳定版](https://github.com/waiwaiwsi/NcmWheel/tree/main)
 
-## 兼容环境
+## 从 v12 升级
 
-| 项目 | 实测环境 |
+| 功能 | v12 | WASAPI 实验版 |
+| --- | --- | --- |
+| 听到的声音 | 网易云客户端直接输出 | 网易云进程回环 → 游戏 WavePlayer → 原生混音 |
+| 独立收音机 | 插件模拟 30%、55%、80% 三档 | 游戏处理场景音效，移除模拟三档 |
+| 十字键上下 | 修改客户端会话音量或模拟档位 | 所有场景只调网易云台的混音增益 |
+| 启用文件 | ncm_wheel.asi | ncm_native.asi |
+
+**仍需运行网易云客户端。** 插件从 Windows 提供的网易云音频会话实时读取声音，不下载歌曲，不写入音频文件。无需本地 WAV、曲名匹配或额外音源配置。仅使用有权在游戏中播放的内容。若音频保护或独占模式阻止回环，插件不会绕过限制。
+
+## 使用前检查
+
+实测环境为 Windows x64、Darner v2026.12.27.01、游戏映像 1.0.2.1、ViceHook 0.33.0（822d85ec）和网易云音乐 3.1.46.205697。其他版本未验证。
+
+- 本版按完整路径 `D:\CloudMusic\cloudmusic.exe` 和媒体会话 `cloudmusic.exe` 识别客户端。安装在其他目录时，请修改 [matches_process](src/control.rs) 及对应测试后编译。
+- 只使用一个网易云音频输出会话。先在客户端选好歌单，播放数秒再暂停。保持 Windows 音量混合器中的网易云未静音。
+- 启动游戏，打开轮盘，选择「网易云音乐」。首次选台需等待音频设备就绪。切到其他台或关闭电台后，插件会请求暂停网易云。
+
+## Xbox 手柄
+
+仅在游戏处于前台、原版选台轮盘打开且高亮网易云时接管以下按键。轮盘仍可见时可松开十字键左。
+
+| 按键 | 功能 |
 | --- | --- |
-| 平台 | Windows x64，Darner 离线单机，游戏映像 1.0.2.1 |
-| 加载器 | ViceHook 0.33.0（822d85ec） |
-| 音乐客户端 | 网易云音乐 Windows 3.1.46.205697，媒体会话标识 cloudmusic.exe |
-| 输入 | Xbox 手柄 |
+| B / X | 下一首 / 上一首 |
+| 十字键 ↑ / ↓ | 增加 / 降低本台增益 |
 
-本版依赖特定游戏构建。其他版本可能不兼容，更新后请先备份。音量功能按进程路径 `D:\CloudMusic\cloudmusic.exe` 匹配。若客户端安装在其他目录，需在 `src/control.rs` 的 `matches_process` 中调整路径及对应测试，再自行编译。不要用多个电台插件同时注册同一个台。
+A、Y、LB、RB 留给游戏。初始增益 50%，默认每次调整 20 个百分点，范围 0–100%。如需修改步长，在插件旁的 `ncm_wheel_step.txt` 填入 1–100 的整数，重启生效。v12 的 `ncm_wheel_volume.txt` 不再生效。增益为零时歌曲仍可继续播放。
 
-## 安装与卸载
+## 安装与回滚
 
-1. 准备已授权的离线单机环境和可正常工作的 ViceHook。仓库不包含游戏、加载器、客户端或音乐。
-2. 按下方步骤编译，将生成的 `ncm_wheel.dll` 复制并改名为 `ncm_wheel.asi`。完全退出游戏后，将该文件放进 Darner 当前使用的 `mods` 目录，与 `ViceHook.dll` 同级。若有旧版插件，先移出备份。
-3. 启动网易云，播放一首歌后可暂停，让系统识别媒体会话。启动游戏，打开原生电台轮盘并选中网易云音乐。
-4. 卸载时完全退出游戏，移出 `ncm_wheel.asi`。可另行移出同名日志和下列可选配置。不要删除共用加载器、其他插件或存档。
+仓库提供源码，不包含游戏、加载器、音乐或预编译插件。请先按下方命令构建。**更换插件前完全退出游戏和 Darner，勿使用 Insert 热重载。** 为保护异步回调，插件会留在进程内直至游戏退出。
 
-## 手柄操作
+1. 备份并移出旧版电台 ASI。将生成的 `ncm_native.asi` 放到当前 Darner 的 `mods` 目录，与 `ViceHook.dll` 同级。不要同时启用多个版本或其他注册相同电台的插件。
+2. 卸载时移出 `ncm_native.asi`。回滚时恢复原来的 `ncm_wheel.asi`。无需替换任何游戏原始文件。
+3. [可选切换脚本](Switch-Ncm.ps1) 只适用于脚本内哈希匹配的 v12 构建。将脚本与新 ASI 放在游戏目录外的同一文件夹，运行 `.\Switch-Ncm.ps1 Install -Mods '实际插件目录'`。恢复时改用 `Restore`，并保留安装时使用的 ASI 供哈希核对。自行编译的 v12 若哈希不同，请手动备份和切换。
 
-仅在选台界面打开且高亮网易云时接管以下按键。轮盘仍显示时可松开方向键左。每次按下触发一次。
+## 音量和排障
 
-| 按键 | 车载与耳机 | 独立收音机 |
-| --- | --- | --- |
-| B | 下一首 | 下一首 |
-| X | 上一首 | 上一首 |
-| 十字键 ↑ | 增加 20 个百分点 | 升一档 |
-| 十字键 ↓ | 减少 20 个百分点 | 降一档 |
+为防止桌面和游戏同时出声，插件会将网易云独立会话暂时降低到约 −80 dB，并在游戏混音前补偿信号。正常离台或关闭窗口时尝试恢复原值，不改变系统、游戏或其他应用总音量。进程内的提示音也可能进入电台。
 
-A、Y、LB、RB 留给游戏。收音机低、中、高档为 **30%、55%、80%**，使用插件自己的档位。原生档位显示未同步。
+- **没有声音**：检查客户端安装路径、播放队列、静音及输出设备。客户端重启或音频设备切换后，先离台再重选。
+- **强制退出后网易云很轻**：下次启动会根据 `ncm_session.restore`、同一进程和当前音量尝试恢复。若客户端也已重启，请检查 Windows 音量混合器。
+- **查看日志**：`ncm_native.log` 中的 `WASAPI pid` 表示采集已启动，`signal_packets` 表示非静音输入，`hits` 和 `blocks` 表示游戏侧调用和填充。分享日志前请移除本机信息。
 
-## 可选设置
+## 原理与构建
 
-在插件旁新建纯文本文件，仅填写整数，重启生效。
 
-| 文件 | 默认值 | 含义 |
-| --- | --- | --- |
-| `ncm_wheel_step.txt` | 20 | 车载及耳机每次增减的百分点，范围 1–100 |
-| `ncm_wheel_volume.txt` | 25 | 初次播放音量上限，范围 0–100，与当前会话音量取较小值 |
+capture.rs 以唯一匹配的网易云音频会话 PID 及其子进程为目标，使用异步激活和事件驱动 WASAPI。默认独立采集会话、48 kHz 浮点 7.1，拒绝时尝试其他布局。提取前置声道，必要时使用中置。source.rs 通过原子环形缓冲和 60 ms 预缓冲送入 inject.rs，256 帧一块，最终由游戏处理车内外、方向、遮挡与原版档位。媒体控制、封面和临时会话电平管理见 media.rs。未实现上游所有多设备恢复和响度分析功能。
 
-仅调整唯一匹配的网易云活跃会话，不调整系统或游戏总音量。正常关闭时尝试恢复原音量。若听不到声音，检查客户端是否已有播放队列、是否静音、进程路径是否匹配以及 `ncm_wheel.log` 和 ViceHook 日志。分享日志前请检查本机信息。
-
-## 已验证与已知限制
-
-- 实机新增第 23 个轮盘选项，保留原台。支持切台播放与暂停、曲目信息和动态封面。已验证手柄切歌、音量、离开轮盘放开按键，以及场景收音机三档会话读回。
-- 地图、菜单和 Alt+F4 暂停在开发期间验证过。第十二版未逐项重测。用户此前确认封面更新及启动串音改善，未对第十二版做轮盘持续打开的连续目视复核或多轮冷启动听测。
-- **离开独立收音机所在房间后可能继续播放**。暂未实现原生距离衰减、隔墙效果或离房自动暂停。离开前可切台或关闭设备。
-- 未做同场景性能对照、客户端断开重连全流程及照片模式专项回归。请勿用于联网模式。
-
-## 从源码构建
-
-使用 Rust 1.100.1、Windows GNU x64 工具链及配套链接器。首次构建需下载 Cargo.lock 锁定的依赖。PowerShell 在仓库根目录运行以下命令。
+Windows x64，Rust 1.100.1 GNU，使用与 v12 相同的 windows 0.58 和已锁定的 windows-core，启用 implement 接口。默认特性构建，在解压后的源码根目录运行以下 PowerShell 命令。
 
 ```powershell
-rustup toolchain install 1.100.1-x86_64-pc-windows-gnu
-cargo +1.100.1-x86_64-pc-windows-gnu test --locked --release
-cargo +1.100.1-x86_64-pc-windows-gnu build --locked --release
-Copy-Item target\release\ncm_wheel.dll ncm_wheel.asi
+$tc='1.100.1-x86_64-pc-windows-gnu'
+rustup toolchain install $tc --profile minimal
+$root=rustc "+$tc" --print sysroot
+$bin=Join-Path $root 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
+$env:Path="$bin;$env:Path"
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=Join-Path $bin 'x86_64-w64-mingw32-gcc.exe'
+cargo "+$tc" test --locked --release
+cargo "+$tc" build --locked --release
+Copy-Item target\release\ncm_wheel.dll ncm_native.asi
 ```
-
-第十二版本机离线测试 36 通过、0 失败、3 跳过。跳过项涉及本地映像、原生表及实际媒体会话。默认构建即可。
 
 ## 来源与许可
 
-基于 [c4k3ss/GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) 的 MIT 许可源码，保留 [LICENSE](LICENSE)。修改包括网易云会话控制、独立音量、封面与手柄交互。感谢 [ViceHook](https://github.com/0x000NULL/vicehook) 提供接口。设备查询与 HUD 兼容性参考了 [Custom Radio](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) 的公开实现，该项目适用其自身 GPL 许可。第三方依赖见 [清单](licenses/dependencies.csv) 和 licenses 目录。
-
-非官方社区项目，与游戏或音乐平台无隶属关系。
-
+基于 [c4k3ss/GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/tree/b8f305e91812d1c9c01a3595f20053b04843d745) 的 MIT 许可源码，保留 [LICENSE](LICENSE)。感谢 [ViceHook](https://github.com/0x000NULL/vicehook) 提供接口。设备查询与 HUD 兼容性参考了 [Custom Radio](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) 的公开实现，该项目适用其自身 GPL 许可。第三方依赖见 [清单](licenses/dependencies.csv)。

@@ -1,6 +1,9 @@
 //! NcmWheel, derived from c4k3ss MIT station and wheel code. See LICENSE.
-//! No audio capture, audio injection or updater modules are compiled.
 #![allow(clippy::missing_safety_doc)]
+mod inject;
+mod source;
+mod capture;
+
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +66,7 @@ static mut INSTANCE: HANDLE = std::ptr::null_mut();
 
 /// Log file next to the DLL: ncm_wheel.log (append).
 pub fn log(msg: &str) {
-    let path = our_dir().join("ncm_wheel.log");
+    let path = our_dir().join("ncm_native.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         // one write per line: two threads' lines do not mix (writeln! writes in pieces; the file is opened to append)
@@ -322,7 +325,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
-    log(&format!("ncm_wheel loaded from {}", log_path(&our_dir())));
+    log(&format!("ncm_wheel WASAPI loaded from {}", log_path(&our_dir())));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\ncm_wheel_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -377,7 +380,17 @@ fn start_up() -> u32 { unsafe {
         let h = if st != 0 { game::station_hash(st) } else { 0 };
         log(&format!("  wheel[{i}] station {st:#x} hash {h:#010x}"));
     }
+    if !probe::readable(base+inject::VT_WAVE_PLAYER,8) ||
+        game::rq(base+inject::VT_WAVE_PLAYER)!=base+inject::FN_GENERATE {
+        log("WavePlayer mismatch; no station registered"); return 1;
+    }
     IMAGE.store(base, Ordering::SeqCst);
+    // The callback and the WASAPI worker can outlive a loader reload.
+    let mut pinned=std::ptr::null_mut();
+    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_PIN,
+        OUR_MODULE as *const u16,&mut pinned)==0 {log("cannot pin capture module");return 1;}
+    if let Err(e)=capture::start(){ log(&format!("native source error: {e}"));return 1; }
     // step 2: the v1 recipe in-process
     let Some(clone) = retry("add_station", 30, 2, || setup::add_station(base,r)) else { RUNNING.store(false, Ordering::SeqCst); return 1; };
     // the music guard first: self-contained, survives unloads (see silence.rs); covers the old 0x219a62 call-site hook too
@@ -393,6 +406,7 @@ fn start_up() -> u32 { unsafe {
             (0, 0, 0)
         }
     };
+
     let row = retry("row", 30, 2, || setup::install_row(base, r)) == Some(true);
     
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
@@ -412,10 +426,11 @@ fn start_up() -> u32 { unsafe {
     let mut windows=close::Hooks::start();
     let mut scan_at=std::time::Instant::now();
     let keys=pad::keys();let mut steady=0u8;
-    let mut speaker=control::Speaker::default();
-    let mut last_requests=silence::requests();
-    let mut open_seq=0;
-    let mut was_live=false;
+    let mut stats_at=std::time::Instant::now();
+    let mut last_hits=0;
+    let mut grace=0u8;
+
+
     let mut paused=false;
     let vh=GetModuleHandleW("ViceHook.dll".encode_utf16().chain(Some(0)).collect::<Vec<_>>().as_ptr());
     type GameState=unsafe extern "C" fn(*mut u32)->u32;
@@ -428,6 +443,7 @@ fn start_up() -> u32 { unsafe {
         let now=std::time::Instant::now();
         if now>=scan_at { windows.refresh(); scan_at=now+std::time::Duration::from_secs(2); }
         if close::pending(){
+            source::enable(false);
             if let Some(m)=client.as_mut(){m.pause_on_close();}
             close::done();
             log("exit: close request handled");
@@ -439,7 +455,7 @@ fn start_up() -> u32 { unsafe {
             continue;
         }
         if client.is_none() && now>=retry_at {
-            client=media::Media::new(step).ok();
+            client=media::Media::new().ok();
             retry_at=now+std::time::Duration::from_secs(3);
         }
         if let Some(query)=query{
@@ -454,19 +470,31 @@ fn start_up() -> u32 { unsafe {
         if !paused {
         let selected=game::radio_object(base)==r && game::radio_on(r) &&
             game::player_station(base,r)==clone;
-        let requests=silence::requests();
-        let seq=pad::FOOT_OPEN.load(Ordering::Acquire);
-        let eligible=game::radio_object(base)==r && !game::radio_on(r) && game::rq(r+game::O_PLAYER_VEH)==0;
-        let live=speaker.update(eligible,(seq!=open_seq).then_some(seq as u32==setup::RC_HASH),requests!=last_requests);
-        if live!=was_live || seq as u32!=open_seq as u32 {log(&format!("speaker opened={} eligible={eligible} requests={requests} live={live}",seq!=open_seq));}
-        was_live=live;open_seq=seq;last_requests=requests;
-        steady=if selected || live{steady.saturating_add(1)}else{0};
+        let hits=inject::HITS.load(Ordering::Relaxed);
+        let rendering=hits!=last_hits;
+        last_hits=hits;
+        // Never auto-start the client on an unrelated car radio or a short preload.
+        let speaker=game::radio_object(base)==r && !game::radio_on(r) &&
+            game::rq(r+game::O_PLAYER_VEH)==0 &&
+            pad::FOOT_OPEN.load(Ordering::Acquire) as u32==setup::RC_HASH;
+        grace=if !speaker{0}else if rendering{6}else{grace.saturating_sub(1)};
+        steady=if selected || grace>0 {steady.saturating_add(1)}else{0};
         }
-        if let Some(m)=client.as_mut(){
-            let key=keys.try_iter().find(|(t,_)|t.elapsed().as_millis()<350).map(|(_,a)|a);
-            m.tick(steady>=3,paused,was_live,key,icon::show_art);
-            close::owned(m.owns_session());
+        let key=keys.try_iter().find(|(t,_)|t.elapsed().as_millis()<350).map(|(_,a)|a);
+        let transport=key.filter(|&a| !source::action(a,step));
+        {
+            if let Some(m)=client.as_mut(){
+                m.tick(steady>=3,paused,transport,icon::show_art);
+                close::owned(m.owns_session());
+            }else{source::enable(false)}
         }
+        if now>=stats_at {
+            stats_at=now+std::time::Duration::from_secs(10);
+            log(&format!("native hits={} blocks={} lost={} late={} muted={} menu={} {}",inject::HITS.load(Ordering::Relaxed),
+                inject::BLOCKS.load(Ordering::Relaxed),inject::SPINS_LOST.load(Ordering::Relaxed),
+                inject::OUT_OF_ORDER.load(Ordering::Relaxed),inject::MUTED.load(Ordering::Relaxed),paused,source::status()));
+        }
+        if let Some(msg)=inject::take_overlap(){log(&msg);}
         icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
         #[cfg(feature = "dev")] textlog::drain(false);
         #[cfg(feature = "dev")] setup::dev_tick();
@@ -501,6 +529,7 @@ pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, reserved: *
         songs::teardown();
 
 
+        if unload { inject::teardown(); }
         silence::teardown();
         #[cfg(feature = "dev")] textlog::vi_textlog_off(std::ptr::null());
         if unload { icon::vi_icon_remove(std::ptr::null()); }
@@ -578,6 +607,8 @@ mod control;
 mod pad;
 mod media;
 mod close;
+
+
 
 
 

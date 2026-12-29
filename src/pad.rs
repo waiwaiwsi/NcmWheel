@@ -10,6 +10,11 @@ pub fn keys()->Receiver<(std::time::Instant,Action)>{
 #[derive(Default)]
 struct Wheel{rows:u64,titles:u64,open:bool,ours:bool}
 impl Wheel{
+    // A still-visible wheel need not rebuild its rows after Alt+Tab.
+    // Keep observing it, but never reserve buttons while unfocused.
+    fn observe(&mut self,allowed:bool,hud:Option<bool>,row:u64,title:u64,tuned:u32)->bool{
+        self.active(hud==Some(true),row,title,tuned) && allowed
+    }
     fn active(&mut self,left:bool,row:u64,title:u64,tuned:u32)->bool{
         if !left {self.open=false;self.ours=false}
         else {
@@ -94,14 +99,14 @@ unsafe extern "C" fn run(){
         let tuned=now();
         
         let allowed=focus && xbox && flags==0;
-        let hud=if allowed{quick_select(image)}else{None};
+        let hud=if allowed || wheel.open {quick_select(image)}else{None};
         let fresh=session.visible(start.elapsed().as_millis() as u64,allowed,left,hud,row);
-        let visible=allowed && (left || hud==Some(true));
+        let visible=allowed && hud==Some(true);
         if visible && fresh {wheel.open=true;}
         let device=DEVICE.load(Ordering::Relaxed);
         let station=device as u32;
         let remote=game::rq(r+game::O_PLAYER_VEH)==0 && !game::radio_on(r);
-        let active=wheel.active(visible,row,title,if remote{station}else{tuned});
+        let active=wheel.observe(allowed,hud,row,title,if remote{station}else{tuned});
         if remote && wheel.open && device!=device_seq{
             FOOT_OPEN.store(device,Ordering::Release);
         }
@@ -220,3 +225,16 @@ fn four_actions_after_left_release(){
     }
 }
 
+
+#[test]
+fn focus_return_without_rebuilding_rows(){
+    let mut w=Wheel::default();
+    let row=23<<32;
+    let t=setup::RC_HASH;
+    let title=(1<<32)|1;
+    assert!(w.observe(true,Some(true),row,title,t));
+    assert!(!w.observe(false,Some(true),row,title,t));
+    assert!(w.observe(true,Some(true),row,title,t));
+    assert!(!w.observe(true,Some(false),row,title,t));
+    assert!(!w.observe(true,Some(true),row,title,t));
+}

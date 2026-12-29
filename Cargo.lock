@@ -68,6 +68,7 @@ version = "0.3.5"
 dependencies = [
  "sha2",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

@@ -9,6 +9,7 @@ pub fn client(id:&str)->bool { id.eq_ignore_ascii_case("cloudmusic.exe") }
 pub fn matches_process(path:&str)->bool {
     path.eq_ignore_ascii_case(r"D:\CloudMusic\cloudmusic.exe")
 }
+#[cfg(test)]
 pub fn volume(current:f32, step:u8, up:bool)->f32 {
     let delta=step.clamp(1,100) as f32/100.;
     (current+if up {delta} else {-delta}).clamp(0.,1.)
@@ -170,40 +171,4 @@ fn dpad(){
         assert_eq!(button(false,true,true,4,k),None);
     }    assert_eq!(volume(0.25,20,true),0.45);
     assert_eq!(volume(0.1,20,false),0.);
-}
-#[derive(Default)]
-
-pub struct Speaker{live:bool,miss:u8}
-impl Speaker{
-    pub fn update(&mut self,eligible:bool,selection:Option<bool>,request:bool)->bool{
-        if !eligible {*self=Self::default();return false}
-        if let Some(ours)=selection{self.live=ours;self.miss=0;}
-        if request {self.miss=0} else {self.miss=self.miss.saturating_add(1)}
-        if self.miss>=8{self.live=false}
-        self.live
-    }
-}
-#[test]
-fn speaker_lifecycle(){
-    let mut s=Speaker::default();
-    assert!(!s.update(true,None,true));
-    assert!(!s.update(true,Some(false),true));
-    assert!(s.update(true,Some(true),true));
-    assert!(s.update(true,None,true));
-    assert!(!s.update(true,Some(false),true));
-    assert!(s.update(true,Some(true),true));
-    for _ in 0..7{assert!(s.update(true,None,false))}
-    assert!(!s.update(true,None,false));
-    assert!(!s.update(false,Some(true),true));
-}
-pub const LEVELS:[f32;3]=[0.30,0.55,0.80];
-pub fn speaker_step(i:usize,up:bool)->usize{
-    if up {(i+1).min(2)} else {i.saturating_sub(1)}
-}
-#[test]
-fn speaker_levels(){
-    let mut i=0;
-    for (up,v) in [(false,0.30),(true,0.55),(true,0.80),(true,0.80),(false,0.55),(false,0.30)]{
-        i=speaker_step(i,up);assert_eq!(LEVELS[i],v)
-    }
 }

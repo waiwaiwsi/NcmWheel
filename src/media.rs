@@ -22,7 +22,7 @@ fn find(m:&Manager)->Result<Option<Session>>{
     }
     Ok(found)
 }
-fn client_pid(pid:u32)->bool{
+pub(crate) fn client_pid(pid:u32)->bool{
     use windows_sys::Win32::{System::Threading::*,Foundation::CloseHandle};
     unsafe{
         let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
@@ -33,7 +33,7 @@ fn client_pid(pid:u32)->bool{
         ok!=0 && control::matches_process(&String::from_utf16_lossy(&buf[..n as usize]))
     }
 }
-fn target()->Result<Option<ISimpleAudioVolume>>{unsafe{
+fn target()->Result<Option<(u32,ISimpleAudioVolume)>>{unsafe{
     let en:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;
     let devices=en.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE)?;
     let mut matches=Vec::new();
@@ -43,25 +43,20 @@ fn target()->Result<Option<ISimpleAudioVolume>>{unsafe{
         let sessions=mgr.GetSessionEnumerator()?;
         for j in 0..sessions.GetCount()?{
             let c=sessions.GetSession(j)?;
-            if c.GetState()?!=AudioSessionStateActive{continue}
+            if c.GetState()?==AudioSessionStateExpired{continue}
             let pid=c.cast::<IAudioSessionControl2>()?.GetProcessId()?;
-            if pid!=0 && client_pid(pid){matches.push(c.cast::<ISimpleAudioVolume>()?)}
+            if pid!=0 && client_pid(pid){matches.push((pid,c.cast::<ISimpleAudioVolume>()?))}
         }
     }
     Ok(control::unique(matches.into_iter()))
 }}
-fn send(s:&Session,a:Action,step:u8)->Result<bool>{
+fn send(s:&Session,a:Action)->Result<bool>{
     match a{
         Action::Play=>if s.GetPlaybackInfo()?.PlaybackStatus()?==Status::Playing{Ok(true)}else{s.TryPlayAsync()?.get()},
         Action::Pause=>s.TryPauseAsync()?.get(),
         Action::Next=>s.TrySkipNextAsync()?.get(),
         Action::Previous=>s.TrySkipPreviousAsync()?.get(),
-        Action::Up|Action::Down=>unsafe{
-            let Some(v)=target()? else{return Ok(false)};
-            let x=control::volume(v.GetMasterVolume()?,step,a==Action::Up);
-            v.SetMasterVolume(x,std::ptr::null())?;
-            Ok((v.GetMasterVolume()?-x).abs()<0.001)
-        }
+        Action::Up|Action::Down=>Ok(false)
     }
 }
 type Props=windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
@@ -85,43 +80,89 @@ fn artwork(props:&Props)->Result<Option<(u64,Vec<u8>)>>{
     let id=u64::from_le_bytes(Sha256::digest(&pixels)[..8].try_into().unwrap());
     Ok(Some((id,pixels)))
 }
+
+
+use crate::{capture,source};
+// Record the scalar, never audio. Recover only this same live client session.
+fn recovery()->std::path::PathBuf{crate::our_dir().join("ncm_session.restore")}
+#[cfg(not(test))]
+fn recover(){
+    let Ok(t)=std::fs::read_to_string(recovery()) else{return};
+    let Some((p,b))=t.split_once(' ') else{return};
+    let (Ok(pid),Ok(bits))=(p.parse::<u32>(),b.parse::<u32>()) else{return};
+    let saved=f32::from_bits(bits);
+    if !(source::LOW..=1.).contains(&saved){return}
+    if let Ok(Some((active,v)))=target(){unsafe{
+        if active==pid && v.GetMasterVolume().is_ok_and(|x|(x-source::LOW).abs()<0.000001)
+            && v.SetMasterVolume(saved,std::ptr::null()).is_ok(){
+            crate::log("NCM restored previous session after interrupted exit");
+            let _=std::fs::remove_file(recovery());
+        }
+    }}
+}
+struct Route{pid:u32,v:ISimpleAudioVolume,saved:f32,after:Instant}
+impl Route{
+    fn acquire(pid:u32,v:ISimpleAudioVolume,playing:bool)->Result<Option<Self>>{unsafe{
+        let saved=v.GetMasterVolume()?;
+        if v.GetMute()?.as_bool() || saved<source::LOW{return Ok(None)}
+        if std::fs::write(recovery(),format!("{} {}",pid,saved.to_bits())).is_err(){
+            crate::log("NCM cannot save previous level; not changing session");
+            return Ok(None)
+        }
+        v.SetMasterVolume(source::LOW,std::ptr::null())?;
+        let after=Instant::now()+Duration::from_millis(if playing{700}else{150});
+        Ok(Some(Self{pid,v,saved,after}))
+    }}
+    fn level_ok(&self)->bool{unsafe{
+        self.v.GetMasterVolume().is_ok_and(|v|(v-source::LOW).abs()<0.000001)
+    }}
+    fn valid(&self)->bool{unsafe{
+        capture::ready(self.pid) && self.level_ok() && self.v.GetMute().is_ok_and(|x|!x.as_bool())
+    }}
+}
+impl Drop for Route{
+    fn drop(&mut self){
+        source::enable(false);
+        if self.level_ok(){
+            let ok=unsafe{self.v.SetMasterVolume(self.saved,std::ptr::null()).is_ok()};
+            if ok{let _=std::fs::remove_file(recovery());}
+            crate::log(&format!("NCM restore session={ok}"));
+        }
+    }
+}
+
 pub struct Media{
     menu:control::Menu,check:control::Recheck,text:(String,String),manager:Manager,session:Option<Session>,token:Option<windows::Foundation::EventRegistrationToken>,revision:Arc<AtomicU64>,
-    seen:u64,next_check:Instant,next_art:Instant,state:State,speaker:bool,tier:usize,personal:f32,level:f32, saved:Option<(ISimpleAudioVolume,f32,f32)>,retry:Instant,step:u8,_apt:Apartment
+    released:bool,last_playing:Option<bool>,route:Option<Route>,retry:Instant,seen:u64,next_check:Instant,next_art:Instant,state:State,_apt:Apartment
 }
 impl Media{
-    pub fn new(step:u8)->Result<Self>{
+    pub fn new()->Result<Self>{
         unsafe{RoInitialize(RO_INIT_MULTITHREADED)?}
         let apt=Apartment;let now=Instant::now();
+        #[cfg(not(test))] recover();
         Ok(Self{menu:Default::default(),check:Default::default(),text:Default::default(),manager:Manager::RequestAsync()?.get()?,session:None,token:None,
-            revision:Arc::default(),seen:0,next_check:now,next_art:now,state:State::default(),speaker:false,tier:0,personal:0.,level:initial(),saved:None,retry:now,step,_apt:apt})
-    }
-    fn restore(&mut self){
-        if let Some((v,old,last))=self.saved.take(){unsafe{
-            if v.GetMasterVolume().is_ok_and(|x|(x-last).abs()<0.001){
-                let ok=v.SetMasterVolume(old,std::ptr::null()).is_ok();
-                crate::log(&format!("volume restore {old} ok={ok}"));
-            }
-        }}
+            released:false,last_playing:None,route:None,retry:now,revision:Arc::default(),seen:0,next_check:now,next_art:now,state:State::default(),_apt:apt})
     }
     fn unbind(&mut self){
-        self.restore();
+        self.released=false;
+        crate::source::enable(false);
         if let (Some(s),Some(t))=(self.session.take(),self.token.take()){let _=s.RemoveMediaPropertiesChanged(t);}
+        self.route=None;capture::request(0);self.last_playing=None;
         self.state.tune(false,false);
         self.menu=Default::default();
         if self.text!=Default::default(){
             self.text=Default::default();
-            unsafe{crate::songs::set_song("���޸���","")}
+            unsafe{crate::songs::set_song("暂无歌曲","")}
         }
     }
     pub fn owns_session(&self)->bool{self.state.owned && self.session.is_some()}
-    pub fn tick(&mut self,selected:bool,paused:bool,remote:bool,key:Option<Action>,mut show:impl FnMut(Option<(u64,Vec<u8>)>)){
+    pub fn tick(&mut self,selected:bool,paused:bool,key:Option<Action>,mut show:impl FnMut(Option<(u64,Vec<u8>)>)){
         let now=Instant::now();
         if now>=self.next_check{
             self.next_check=now+Duration::from_secs(1);
             let current=find(&self.manager).ok().flatten();
             if current!=self.session {
-                self.unbind();
+                self.pause_on_close();self.unbind();
                 if self.state.changed(None){show(None)}
                 self.session=current;
                 if let Some(s)=&self.session{
@@ -133,59 +174,58 @@ impl Media{
                 }
             }
         }
-        let Some(s)=&self.session else{return};
+        let Some(s)=&self.session else{crate::source::enable(false);return};
+        if !selected {
+            self.released=false;
+            if self.state.owned {self.pause_on_close();}
+            capture::request(0);
+            source::enable(false);
+            return
+        }
+        if !self.state.owned {
+            if paused || self.released || now<self.retry{return}
+            self.retry=now+Duration::from_millis(150);
+            let Ok(Some((pid,v)))=target() else{capture::request(0);return};
+            capture::request(pid);
+            if !capture::ready(pid){return}
+            let playing=s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).ok()==Some(Status::Playing);
+            self.route=Route::acquire(pid,v,playing).ok().flatten();
+            if self.route.is_none(){capture::request(0);self.released=true;crate::log("NCM output muted or unavailable");return}
+            self.next_art=now;
+            self.retry=now+Duration::from_secs(1);
+        }
+        let route=self.route.as_ref().unwrap();
+        let mut valid=route.valid();
+        if now>=self.retry {
+            self.retry=now+Duration::from_secs(1);
+            valid &= target().ok().flatten().is_some_and(|(p,v)| p==route.pid &&
+                unsafe{v.GetMasterVolume().is_ok_and(|x|(x-source::LOW).abs()<0.000001)});
+        }
+        if !valid{
+            self.pause_on_close();
+            self.released=true;
+            crate::log("NCM route changed, stopped; reselect station");
+            return
+        }
+        if paused {source::enable(false);}
         if self.menu.open()!=paused {
             let playing=s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).ok()==Some(Status::Playing);
             if let Some(a)=self.menu.transition(paused,self.state.owned,playing,selected){
-                let ok=send(s,a,self.step).unwrap_or(false);
+                let ok=send(s,a).unwrap_or(false);
                 crate::log(&format!("menu SMTC {a:?} accepted={ok}"));
                 if !ok{self.menu.failed()}
             }
         }
         if paused{return}
+
         if let Some(a)=self.state.tune(true,selected){
-            let ok=send(s,a,self.step).unwrap_or(false);
+            let ok=send(s,a).unwrap_or(false);
             crate::log(&format!("SMTC {:?} accepted={ok}",a));
             if !ok{self.state.owned=false;self.unbind();return}
         }
-        if selected && self.saved.is_none() && now>=self.retry {
-            self.retry=now+Duration::from_millis(500);
-            if let Ok(Some(v))=target(){unsafe{
-                if let Ok(old)=v.GetMasterVolume(){
-                    self.personal=old.min(self.level);
-                    self.speaker=remote;
-                    let x=if remote{control::LEVELS[self.tier]}else{self.personal};
-                    if v.SetMasterVolume(x,std::ptr::null()).is_ok(){
-                        crate::log(&format!("NCM volume {old} -> {x}"));
-                        self.saved=Some((v,old,x));
-                    }
-                }
-            }}
-        }
-        if self.speaker!=remote{
-            if let Some((v,_,last))=self.saved.as_mut(){unsafe{
-                if remote {self.personal=v.GetMasterVolume().unwrap_or(*last);}
-                let x=if remote{control::LEVELS[self.tier]}else{self.personal};
-                if v.SetMasterVolume(x,std::ptr::null()).is_ok(){
-                    *last=x;self.speaker=remote;
-                    crate::log(&format!("NCM speaker={remote} volume={x}"));
-                }
-            }}
-        }
         if let Some(a)=key{
-            let ok=match a{
-                Action::Up|Action::Down=>self.saved.as_mut().is_some_and(|(v,_,last)|unsafe{
-                    let Ok(current)=v.GetMasterVolume() else{return false};
-                    let tier=control::speaker_step(self.tier,a==Action::Up);
-                    let x=if remote{control::LEVELS[tier]}else{control::volume(current,self.step,a==Action::Up)};
-                    if v.SetMasterVolume(x,std::ptr::null()).is_err(){return false}
-                    *last=x;
-                    if remote{self.tier=tier;}
-                    crate::log(&format!("NCM speaker={remote} volume={x}"));
-                    v.GetMasterVolume().is_ok_and(|y|(y-x).abs()<0.001)
-                }),
-                _=>send(s,a,self.step).unwrap_or(false)
-            };
+            let ok=send(s,a).unwrap_or(false);
+            if ok { self.next_art=now;source::enable(false); }
             crate::log(&format!("wheel {a:?} accepted={ok}"));
         }
         let rev=self.revision.load(Ordering::Acquire);
@@ -196,7 +236,7 @@ impl Media{
                 &p.Artist().unwrap_or_default().to_string()
             )).unwrap_or_else(||control::labels("",""));
             let art=props.as_ref().and_then(|p|artwork(p).ok().flatten());
-            if rev!=self.revision.load(Ordering::Acquire){return}
+            if rev!=self.revision.load(Ordering::Acquire){crate::source::enable(false);return}
             let changed=self.text!=text || self.seen!=rev;
             if self.text!=text{
                 unsafe{crate::songs::set_song(&text.0,&text.1)}
@@ -207,15 +247,31 @@ impl Media{
             self.next_art=now+Duration::from_millis(self.check.delay_ms(changed,art.is_some(),self.token.is_some()));
             if self.state.changed(art.as_ref().map(|x|x.0)){show(art)}
         }
+        let playing=s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).ok()==Some(Status::Playing);
+        if self.last_playing!=Some(playing){
+            crate::log(&format!("NCM SMTC reported playing={playing}"));
+            self.last_playing=Some(playing);
+        }
+        source::enable(playing && now>=route.after);
     }
 }
 impl Media{
     pub fn pause_on_close(&mut self){
-        if self.state.owned{if let Some(s)=&self.session{
-            let ok=send(s,Action::Pause,self.step).unwrap_or(false);
-            crate::log(&format!("exit: SMTC pause accepted={ok}"));
+        crate::source::enable(false);
+        if self.state.owned {if let Some(s)=&self.session{
+            let ok=send(s,Action::Pause).unwrap_or(false);
+            let mut stopped=false;
+            for _ in 0..12{
+                if s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).is_ok_and(|st|st!=Status::Playing){stopped=true;break}
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            crate::log(&format!("NCM pause accepted={ok} stopped={stopped}"));
         }}
-        self.restore();
+        self.state.owned=false;
+        self.menu=Default::default();
+        self.route=None;
+        capture::request(0);
+        self.last_playing=None;
     }
 }
 impl Drop for Media{
@@ -229,23 +285,23 @@ mod tests{
     use super::*;
     #[test] #[ignore="requires running local NetEase client, read only"]
     fn local_read(){
-        let m=Media::new(5).unwrap();
+        let m=Media::new().unwrap();
         let s=find(&m.manager).unwrap().expect("unique NCM session");
         let props=s.TryGetMediaPropertiesAsync().unwrap().get().unwrap();
         let text=control::labels(&props.Title().unwrap().to_string(),&props.Artist().unwrap().to_string());
         println!("title chars {} artist chars {}",text.0.chars().count(),text.1.chars().count());
         let (_,p)=artwork(&props).unwrap().unwrap();
         assert_eq!(p.len(),262144);
-        println!("RGBA bytes {} unique active audio {}",p.len(),target().unwrap().is_some());
+        println!("RGBA bytes {} unique audio session {}",p.len(),target().unwrap().is_some());
     }
 }
 
 
 
 
-fn initial()->f32{
-    std::fs::read_to_string(crate::our_dir().join("ncm_wheel_volume.txt")).ok()
-        .and_then(|s|s.trim().parse::<u8>().ok()).filter(|x|*x<=100).unwrap_or(25) as f32/100.
+
+
+#[cfg(test)]
+pub(crate) fn fixture_route(pid:u32,v:ISimpleAudioVolume)->impl Drop{
+    Route::acquire(pid,v,false).unwrap().unwrap()
 }
-
-
