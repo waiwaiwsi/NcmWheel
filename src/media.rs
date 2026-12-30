@@ -131,7 +131,19 @@ impl Drop for Route{
     }
 }
 
+// SMTC can report Paused before the client's render queue is silent.
+// As in upstream inject.rs, keep only the session attenuation for 600 ms.
+// Neither the mixer nor the control loop sleeps for this delay.
+#[derive(Default)]
+struct Tail(Option<Instant>);
+impl Tail {
+    fn arm(&mut self,now:Instant){self.0=Some(now+Duration::from_millis(600));}
+    fn pending(&self,now:Instant)->bool{self.0.is_some_and(|due|now<due)}
+    fn clear(&mut self)->bool{self.0.take().is_some()}
+}
+
 pub struct Media{
+    tail:Tail,
     menu:control::Menu,check:control::Recheck,text:(String,String),manager:Manager,session:Option<Session>,token:Option<windows::Foundation::EventRegistrationToken>,revision:Arc<AtomicU64>,
     released:bool,last_playing:Option<bool>,route:Option<Route>,retry:Instant,seen:u64,next_check:Instant,next_art:Instant,state:State,_apt:Apartment
 }
@@ -140,7 +152,7 @@ impl Media{
         unsafe{RoInitialize(RO_INIT_MULTITHREADED)?}
         let apt=Apartment;let now=Instant::now();
         #[cfg(not(test))] recover();
-        Ok(Self{menu:Default::default(),check:Default::default(),text:Default::default(),manager:Manager::RequestAsync()?.get()?,session:None,token:None,
+        Ok(Self{tail:Tail::default(),menu:Default::default(),check:Default::default(),text:Default::default(),manager:Manager::RequestAsync()?.get()?,session:None,token:None,
             released:false,last_playing:None,route:None,retry:now,revision:Arc::default(),seen:0,next_check:now,next_art:now,state:State::default(),_apt:apt})
     }
     fn unbind(&mut self){
@@ -155,9 +167,16 @@ impl Media{
             unsafe{crate::songs::set_song("暂无歌曲","")}
         }
     }
-    pub fn owns_session(&self)->bool{self.state.owned && self.session.is_some()}
+    pub fn owns_session(&self)->bool{self.route.is_some()}
     pub fn tick(&mut self,selected:bool,paused:bool,key:Option<Action>,mut show:impl FnMut(Option<(u64,Vec<u8>)>)){
         let now=Instant::now();
+        if self.tail.pending(now){return}
+        if self.tail.clear(){self.route=None;}
+        if !selected && self.state.owned {
+            self.released=false;
+            self.stop(true);
+            return
+        }
         if now>=self.next_check{
             self.next_check=now+Duration::from_secs(1);
             let current=find(&self.manager).ok().flatten();
@@ -177,7 +196,6 @@ impl Media{
         let Some(s)=&self.session else{crate::source::enable(false);return};
         if !selected {
             self.released=false;
-            if self.state.owned {self.pause_on_close();}
             capture::request(0);
             source::enable(false);
             return
@@ -256,7 +274,8 @@ impl Media{
     }
 }
 impl Media{
-    pub fn pause_on_close(&mut self){
+    pub fn pause_on_close(&mut self){self.stop(false)}
+    fn stop(&mut self,leaving:bool){
         crate::source::enable(false);
         if self.state.owned {if let Some(s)=&self.session{
             let ok=send(s,Action::Pause).unwrap_or(false);
@@ -269,8 +288,14 @@ impl Media{
         }}
         self.state.owned=false;
         self.menu=Default::default();
-        self.route=None;
         capture::request(0);
+        if leaving && self.route.is_some(){
+            self.tail.arm(Instant::now());
+            crate::log("NCM off station: capture off, holding desktop level for 600ms");
+        }else{
+            self.tail.clear();
+            self.route=None;
+        }
         self.last_playing=None;
     }
 }
@@ -283,6 +308,20 @@ impl Drop for Media{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn tail_restores_once_after_pause(){
+        let mut t=Tail::default();
+        let now=Instant::now();
+        assert!(!t.pending(now));
+        t.arm(now);
+        assert!(t.pending(now+Duration::from_millis(599)));
+        assert!(!t.pending(now+Duration::from_millis(600)));
+        assert!(t.clear());
+        assert!(!t.clear());
+        t.arm(now);
+        assert!(t.clear()); // close cannot rely on a future worker tick
+        assert!(!t.pending(now));
+    }
     #[test] #[ignore="requires running local NetEase client, read only"]
     fn local_read(){
         let m=Media::new().unwrap();

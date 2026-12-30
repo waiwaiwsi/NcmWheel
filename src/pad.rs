@@ -2,6 +2,28 @@ use std::sync::{OnceLock,mpsc::{SyncSender,sync_channel,Receiver},atomic::Atomic
 use crate::control::{Action,button};
 pub static DEVICE:AtomicU64=AtomicU64::new(0);
 pub static FOOT_OPEN:AtomicU64=AtomicU64::new(0);
+// A vehicle/personal radio has its own title queries. Forget the old
+// speaker so its hash cannot turn a fading car stream back into a Play.
+fn observe_speaker(slot:&AtomicU64,remote:bool,open:bool,device:u64,previous:u64){
+    if !remote {
+        if slot.load(Ordering::Relaxed)!=0{slot.store(0,Ordering::Release);}
+    }else if open && device!=previous{
+        slot.store(device,Ordering::Release);
+    }
+}
+
+#[test]
+fn exiting_vehicle_needs_fresh_speaker_selection(){
+    let slot=AtomicU64::new(0);
+    let station=(1u64<<32)|setup::RC_HASH as u64;
+    observe_speaker(&slot,true,true,station,0);
+    assert_eq!(slot.load(Ordering::Acquire),station);
+    observe_speaker(&slot,false,false,station,station);
+    observe_speaker(&slot,true,false,station+1,station);
+    assert_eq!(slot.load(Ordering::Acquire),0);
+    observe_speaker(&slot,true,true,station+(1<<32),station);
+    assert_eq!(slot.load(Ordering::Acquire) as u32,setup::RC_HASH);
+}
 static MODULE:AtomicUsize=AtomicUsize::new(0);
 static KEYS:OnceLock<SyncSender<(std::time::Instant,Action)>>=OnceLock::new();
 pub fn keys()->Receiver<(std::time::Instant,Action)>{
@@ -85,7 +107,7 @@ unsafe extern "C" fn run(){
         let image=crate::image_base();
         if image==0 || !setup::row_in(){continue}
         let r=game::radio_object(image);
-        if r==0{wheel=Wheel::default();previous=0xffff;continue}
+        if r==0{FOOT_OPEN.store(0,Ordering::Release);wheel=Wheel::default();previous=0xffff;continue}
         let mut pid=0;
         GetWindowThreadProcessId(GetForegroundWindow(),&mut pid);
         let mut pad=Pad::default();
@@ -107,9 +129,7 @@ unsafe extern "C" fn run(){
         let station=device as u32;
         let remote=game::rq(r+game::O_PLAYER_VEH)==0 && !game::radio_on(r);
         let active=wheel.observe(allowed,hud,row,title,if remote{station}else{tuned});
-        if remote && wheel.open && device!=device_seq{
-            FOOT_OPEN.store(device,Ordering::Release);
-        }
+        observe_speaker(&FOOT_OPEN,remote,wheel.open,device,device_seq);
         device_seq=device;
         
         let mask=0x6003;
