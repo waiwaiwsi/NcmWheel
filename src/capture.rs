@@ -233,7 +233,15 @@ fn live_ring(){
         request(pid);
         for _ in 0..60{if ready(pid){break}std::thread::sleep(Duration::from_millis(50))}
         assert!(ready(pid),"WASAPI activation failed");
-        let route=crate::media::fixture_route(pid,v.clone());
+        let other:IAudioClient=dev.Activate(CLSCTX_ALL,None).unwrap();
+        let second=GUID::from_u128(0x24746573_7470_46fe_8393_5f74c9a67bb1);
+        other.Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,10000000,0,&fmt.Format,Some(&second)).unwrap();
+        let v2:ISimpleAudioVolume=other.GetService().unwrap();
+        let original=v2.GetMasterVolume().unwrap();
+        v2.SetMasterVolume(0.43,std::ptr::null()).unwrap();
+        let route=crate::media::fixture_route(pid,v.clone(),v2.clone());
+        assert!((v.GetMasterVolume().unwrap()-source::LOW).abs()<0.000001);
+        assert!((v2.GetMasterVolume().unwrap()-source::LOW).abs()<0.000001);
         std::thread::sleep(Duration::from_millis(400));
         source::enable(true);
         let n=out.GetBufferSize().unwrap().min(48000);
@@ -263,6 +271,10 @@ fn live_ring(){
         out.Stop().unwrap();
         println!("peaks={peaks:?} {}",source::status());
         drop(route);
+        let restored=v2.GetMasterVolume().unwrap();
+        v2.SetMasterVolume(original,std::ptr::null()).unwrap();
+        println!("restored both session levels: {} and {}",v.GetMasterVolume().unwrap(),restored);
+        assert!((restored-0.43).abs()<0.00001);
         request(0);
         std::thread::sleep(Duration::from_millis(180));
         assert!((v.GetMasterVolume().unwrap()-saved).abs()<0.00001);

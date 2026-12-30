@@ -33,7 +33,22 @@ pub(crate) fn client_pid(pid:u32)->bool{
         ok!=0 && control::matches_process(&String::from_utf16_lossy(&buf[..n as usize]))
     }
 }
-fn target()->Result<Option<(u32,ISimpleAudioVolume)>>{unsafe{
+struct Output{key:u64,v:ISimpleAudioVolume}
+// A paused client can keep multiple render sessions on one endpoint.
+// Group by both process and endpoint, never by title or display name.
+fn group<T>(rows:Vec<(u32,u32,T)>)->Option<(u32,Vec<T>)>{
+    let &(device,pid,_)=rows.first()?;
+    if rows.iter().any(|(d,p,_)|(*d,*p)!=(device,pid)){return None}
+    Some((pid,rows.into_iter().map(|(_,_,x)|x).collect()))
+}
+#[test]
+fn two_paused_outputs_are_one_target(){
+    assert_eq!(group(vec![(3,6508,1),(3,6508,2)]),Some((6508,vec![1,2])));
+    assert_eq!(group(vec![(3,6508,1),(4,6508,2)]),None);
+    assert_eq!(group(vec![(3,6508,1),(3,2222,2)]),None);
+    assert_eq!(group::<i32>(vec![]),None);
+}
+fn target()->Result<Option<(u32,Vec<Output>)>>{unsafe{
     let en:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;
     let devices=en.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE)?;
     let mut matches=Vec::new();
@@ -44,11 +59,18 @@ fn target()->Result<Option<(u32,ISimpleAudioVolume)>>{unsafe{
         for j in 0..sessions.GetCount()?{
             let c=sessions.GetSession(j)?;
             if c.GetState()?==AudioSessionStateExpired{continue}
-            let pid=c.cast::<IAudioSessionControl2>()?.GetProcessId()?;
-            if pid!=0 && client_pid(pid){matches.push((pid,c.cast::<ISimpleAudioVolume>()?))}
+            let session=c.cast::<IAudioSessionControl2>()?;
+            let pid=session.GetProcessId()?;
+            if pid!=0 && client_pid(pid){
+                let raw=session.GetSessionInstanceIdentifier()?;
+                let id=raw.to_string();
+                CoTaskMemFree(Some(raw.0.cast()));
+                let key=u64::from_le_bytes(Sha256::digest(id?.as_bytes())[..8].try_into().unwrap());
+                matches.push((i,pid,Output{key,v:c.cast::<ISimpleAudioVolume>()?}));
+            }
         }
     }
-    Ok(control::unique(matches.into_iter()))
+    Ok(group(matches))
 }}
 fn send(s:&Session,a:Action)->Result<bool>{
     match a{
@@ -88,46 +110,74 @@ fn recovery()->std::path::PathBuf{crate::our_dir().join("ncm_session.restore")}
 #[cfg(not(test))]
 fn recover(){
     let Ok(t)=std::fs::read_to_string(recovery()) else{return};
-    let Some((p,b))=t.split_once(' ') else{return};
-    let (Ok(pid),Ok(bits))=(p.parse::<u32>(),b.parse::<u32>()) else{return};
-    let saved=f32::from_bits(bits);
-    if !(source::LOW..=1.).contains(&saved){return}
-    if let Ok(Some((active,v)))=target(){unsafe{
-        if active==pid && v.GetMasterVolume().is_ok_and(|x|(x-source::LOW).abs()<0.000001)
-            && v.SetMasterVolume(saved,std::ptr::null()).is_ok(){
-            crate::log("NCM restored previous session after interrupted exit");
-            let _=std::fs::remove_file(recovery());
+    let Ok(Some((active,outputs)))=target() else{return};
+    let mut restored=0;
+    for line in t.lines(){
+        let mut fields=line.split_whitespace();
+        let Some(pid)=fields.next().and_then(|x|x.parse::<u32>().ok()) else{continue};
+        let Some(bits)=fields.next().and_then(|x|x.parse::<u32>().ok()) else{continue};
+        let saved=f32::from_bits(bits);
+        if active!=pid || !(source::LOW..=1.).contains(&saved){continue}
+        let key=fields.next();
+        for out in &outputs{
+            if !match key{Some(k)=>k.parse::<u64>()==Ok(out.key),None=>outputs.len()==1}{continue}
+            if out.low() && unsafe{out.v.SetMasterVolume(saved,std::ptr::null()).is_ok()}{restored+=1;}
         }
-    }}
+    }
+    if restored>0 && restored==t.lines().count(){
+        crate::log("NCM restored previous sessions after interrupted exit");
+        let _=std::fs::remove_file(recovery());
+    }
 }
-struct Route{pid:u32,v:ISimpleAudioVolume,saved:f32,after:Instant}
-impl Route{
-    fn acquire(pid:u32,v:ISimpleAudioVolume,playing:bool)->Result<Option<Self>>{unsafe{
-        let saved=v.GetMasterVolume()?;
-        if v.GetMute()?.as_bool() || saved<source::LOW{return Ok(None)}
-        if std::fs::write(recovery(),format!("{} {}",pid,saved.to_bits())).is_err(){
-            crate::log("NCM cannot save previous level; not changing session");
-            return Ok(None)
-        }
-        v.SetMasterVolume(source::LOW,std::ptr::null())?;
-        let after=Instant::now()+Duration::from_millis(if playing{700}else{150});
-        Ok(Some(Self{pid,v,saved,after}))
-    }}
-    fn level_ok(&self)->bool{unsafe{
+impl Output{
+    fn low(&self)->bool{unsafe{
         self.v.GetMasterVolume().is_ok_and(|v|(v-source::LOW).abs()<0.000001)
     }}
-    fn valid(&self)->bool{unsafe{
-        capture::ready(self.pid) && self.level_ok() && self.v.GetMute().is_ok_and(|x|!x.as_bool())
+}
+struct Route{pid:u32,outputs:Vec<(Output,f32)>,after:Instant}
+impl Route{
+    fn acquire(pid:u32,outputs:Vec<Output>,playing:bool)->Result<Option<Self>>{unsafe{
+        let mut saved=Vec::new();
+        let mut record=String::new();
+        // Read every original value before touching any linked session.
+        for out in outputs{
+            let level=out.v.GetMasterVolume()?;
+            if out.v.GetMute()?.as_bool() || level<source::LOW{continue}
+            record.push_str(&format!("{pid} {} {}\n",level.to_bits(),out.key));
+            saved.push((out,level));
+        }
+        if saved.is_empty(){return Ok(None)}
+        if std::fs::write(recovery(),record).is_err(){
+            crate::log("NCM cannot save previous levels; not changing sessions");
+            return Ok(None)
+        }
+        let after=Instant::now()+Duration::from_millis(if playing{700}else{150});
+        let route=Self{pid,outputs:saved,after};
+        for (out,_) in &route.outputs{
+            out.v.SetMasterVolume(source::LOW,std::ptr::null())?;
+        }
+        crate::log(&format!("NCM matched pid={pid} sessions={}",route.outputs.len()));
+        Ok(Some(route))
     }}
+    fn valid(&self)->bool{
+        capture::ready(self.pid) && self.outputs.iter().any(|(o,_)|o.low() && unsafe{o.v.GetMute().is_ok_and(|x|!x.as_bool())})
+    }
+    fn matches(&self,pid:u32,outputs:&[Output])->bool{
+        self.pid==pid && outputs.iter().all(|o| unsafe{
+            o.v.GetMute().is_ok_and(|m|m.as_bool()) || o.v.GetMasterVolume().is_ok_and(|v|v==0.) ||
+                (o.low() && self.outputs.iter().any(|(x,_)|x.key==o.key))
+        })
+    }
 }
 impl Drop for Route{
     fn drop(&mut self){
         source::enable(false);
-        if self.level_ok(){
-            let ok=unsafe{self.v.SetMasterVolume(self.saved,std::ptr::null()).is_ok()};
-            if ok{let _=std::fs::remove_file(recovery());}
-            crate::log(&format!("NCM restore session={ok}"));
+        let mut ok=true;
+        for (out,saved) in &self.outputs{
+            if out.low(){ok &= unsafe{out.v.SetMasterVolume(*saved,std::ptr::null()).is_ok()};}
         }
+        if ok{let _=std::fs::remove_file(recovery());}
+        crate::log(&format!("NCM restore session={ok} count={}",self.outputs.len()));
     }
 }
 
@@ -216,8 +266,7 @@ impl Media{
         let mut valid=route.valid();
         if now>=self.retry {
             self.retry=now+Duration::from_secs(1);
-            valid &= target().ok().flatten().is_some_and(|(p,v)| p==route.pid &&
-                unsafe{v.GetMasterVolume().is_ok_and(|x|(x-source::LOW).abs()<0.000001)});
+            valid &= target().ok().flatten().is_some_and(|(p,v)|route.matches(p,&v));
         }
         if !valid{
             self.pause_on_close();
@@ -331,7 +380,7 @@ mod tests{
         println!("title chars {} artist chars {}",text.0.chars().count(),text.1.chars().count());
         let (_,p)=artwork(&props).unwrap().unwrap();
         assert_eq!(p.len(),262144);
-        println!("RGBA bytes {} unique audio session {}",p.len(),target().unwrap().is_some());
+        println!("RGBA bytes {} unique output group {}",p.len(),target().unwrap().is_some());
     }
 }
 
@@ -341,6 +390,38 @@ mod tests{
 
 
 #[cfg(test)]
-pub(crate) fn fixture_route(pid:u32,v:ISimpleAudioVolume)->impl Drop{
-    Route::acquire(pid,v,false).unwrap().unwrap()
+pub(crate) fn fixture_route(pid:u32,v:ISimpleAudioVolume,other:ISimpleAudioVolume)->impl Drop{
+    Route::acquire(pid,vec![Output{key:0,v},Output{key:1,v:other}],false).unwrap().unwrap()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore="read-only desktop session diagnostics"]
+fn output_inventory()->Result<()>{
+    let m=Media::new()?;
+    let s=find(&m.manager)?;
+    println!("SMTC playing={:?}",s.as_ref().and_then(|s|s.GetPlaybackInfo().ok()?.PlaybackStatus().ok()).map(|x|x==Status::Playing));
+    unsafe{
+        let en:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;
+        let devices=en.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE)?;
+        let default=en.GetDefaultAudioEndpoint(eRender,eMultimedia).ok();
+        let id=|d:&IMMDevice|{let p=d.GetId().ok()?;let name=p.to_string().ok();CoTaskMemFree(Some(p.0.cast()));name};
+        for i in 0..devices.GetCount()?{
+            let dev=devices.Item(i)?;
+            let main=default.as_ref().and_then(&id)==id(&dev);
+            let mgr:IAudioSessionManager2=dev.Activate(CLSCTX_ALL,None)?;
+            let sessions=mgr.GetSessionEnumerator()?;
+            println!("endpoint {i} default={main} count={}",sessions.GetCount()?);
+            for j in 0..sessions.GetCount()?{
+                let c=sessions.GetSession(j)?;
+                let pid=c.cast::<IAudioSessionControl2>()?.GetProcessId()?;
+                if client_pid(pid){
+                    let v=c.cast::<ISimpleAudioVolume>()?;
+                    println!("NCM pid={pid} state={:?} mute={:?} level={:?}",c.GetState(),v.GetMute(),v.GetMasterVolume());
+                }
+            }
+        }
+    }
+    println!("selected={:?}",target().map(|t|t.map(|x|(x.0,x.1.len()))));
+    Ok(())
 }
